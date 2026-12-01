@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import selectors
 import signal
 import socket
 import subprocess
@@ -234,9 +235,9 @@ class Profile(dbus.service.Object):
                         endpoints.select(endpoints.buds)
                         emit("audio-primed")
                     elif action == "buds":
+                        endpoints.stop_meter()
                         endpoints.select(endpoints.buds)
                         endpoints.suspend_buds(False)
-                        endpoints.monitor(endpoints.buds)
                     elif action == "call-priority":
                         # Phone call has absolute top priority: immediately release Buds to phone
                         endpoints.mute_fallback(True)
@@ -248,9 +249,7 @@ class Profile(dbus.service.Object):
                         endpoints.mute_fallback(True)
                         endpoints.select(endpoints.fallback)
                         endpoints.monitor(endpoints.fallback)
-                        if action == "standby":
-                            endpoints.suspend_buds(True)
-                        elif action == "fallback-held":
+                        if action == "fallback-held":
                             emit("handoff-failed", message="Request rejected or timed out; local audio remains muted")
 
                 def changed(status):
@@ -278,17 +277,54 @@ class Profile(dbus.service.Object):
                 self.on_state = changed
                 changed(ready)
                 emit("native-ready", fallback=endpoints.fallback["name"], state=ready)
-                while not self.closed.is_set():
-                    try:
-                        self.receive(0.05)
-                        now = time.monotonic()
-                        apply(policy.tick(now))
-                        peak = endpoints.peak()
-                        if peak is not None:
-                            apply(policy.peak(peak, now))
-                    except (OSError, dbus.DBusException, RuntimeError) as error:
-                        emit("control-lost", message=str(error))
-                        break
+                self.sock.setblocking(False)
+                sel = selectors.DefaultSelector()
+                sel.register(self.sock, selectors.EVENT_READ, "sock")
+                registered_pipe = None
+                try:
+                    while not self.closed.is_set():
+                        try:
+                            current_pipe = endpoints.recorder.stdout if endpoints.recorder else None
+                            if current_pipe is not registered_pipe:
+                                if registered_pipe is not None:
+                                    try:
+                                        sel.unregister(registered_pipe)
+                                    except (KeyError, ValueError):
+                                        pass
+                                registered_pipe = current_pipe
+                                if registered_pipe is not None:
+                                    sel.register(registered_pipe, selectors.EVENT_READ, "meter")
+
+                            now = time.monotonic()
+                            timeout = max(0.01, min(0.5, policy.request_deadline - now)) if policy.request_deadline is not None else 0.5
+                            events = sel.select(timeout)
+
+                            for key, _ in events:
+                                if key.data == "sock":
+                                    try:
+                                        data = self.sock.recv(4096)
+                                    except BlockingIOError:
+                                        data = None
+                                    if data == b"":
+                                        raise ConnectionError("Buds closed the SMEP connection")
+                                    if data:
+                                        self.buffer.extend(data)
+                                        for command, payload, raw in smep.packets(self.buffer):
+                                            status = smep.state(command, payload)
+                                            emit("rx", hex=raw.hex(" "), state=status)
+                                            if status is not None and self.on_state is not None:
+                                                self.on_state(status)
+                                elif key.data == "meter":
+                                    peak = endpoints.peak()
+                                    if peak is not None:
+                                        apply(policy.peak(peak, time.monotonic()))
+
+                            apply(policy.tick(time.monotonic()))
+                        except (OSError, dbus.DBusException, RuntimeError) as error:
+                            emit("control-lost", message=str(error))
+                            break
+                finally:
+                    sel.close()
 
             # with Endpoints exited:
             # BudsSwitchWait null-sink is unloaded and default sink is restored to physical speaker!

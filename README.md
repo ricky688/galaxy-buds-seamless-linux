@@ -11,7 +11,7 @@ It maintains Samsung’s proprietary **SMEP** (Samsung Multi-point Endpoint Prot
 - **Fast Handoff (< 300 ms)**: Overlaps A2DP endpoint startup with the native request for instant audio playback.
 - **Phone Call Priority**: Gives phone calls absolute precedence—immediately yields the Buds to incoming or active phone calls (HFP / CIS calls), suspending Linux A2DP audio and suppressing auto-switch requests until the call ends.
 - **No Speaker Leaks**: Redirects background Linux audio to a private `BudsSwitchWait` virtual sink when the phone owns the Buds.
-- **Zero-Touch Return to Mobile**: Automatically yields the Buds back to the phone after 2 seconds of local Linux silence.
+- **Keeps Linux Selected While Idle**: Pausing media keeps the Buds as the Linux output until the Buds report a native handoff.
 - **Self-Healing Connection**: Automatically handles remote socket resets with an exponential backoff (`1s -> 2s -> 4s -> 8s -> 15s`).
 
 ---
@@ -74,8 +74,8 @@ python3 buds_switch.py seamless <YOUR_BUDS_MAC>
 Leave this command running in the background or terminal:
 - **Phone playing audio**: Linux remains quietly in the background; phone audio plays continuously.
 - **Incoming / Active Phone Call**: Phone calls take absolute precedence. Linux immediately yields audio, suspends the Buds sink, and suppresses takeover requests so you can answer and converse on your phone without interruption.
-- **Play audio on Linux**: When Linux plays sound (> 100 ms), it automatically requests foreground and takes over playback.
-- **Stop audio on Linux**: After 2 seconds of silence, Linux automatically yields and the phone resumes playback.
+- **Play audio on Linux**: If another device owns the Buds, sustained Linux audio can request a handoff.
+- **Stop audio on Linux**: The Buds remain selected while Linux is idle. Starting playback on the phone can trigger a native handoff.
 
 ---
 
@@ -130,15 +130,20 @@ To keep the switcher running continuously in the background on login:
   ```sh
   python3 buds_switch.py take <YOUR_BUDS_MAC>
   ```
-- **Run Unit Tests**:
-  ```sh
-  python3 -m unittest -v
-  ```
 
 ---
 
 ## Technical Architecture & Behavior
 
 - **Private Waiting Sink**: While phone audio is active, Linux streams on managed outputs follow a private `BudsSwitchWait` null sink. It prevents sound leaks to physical speakers while calculating audio peaks.
-- **Overlapping A2DP Startup**: The switcher sends the MDE foreground request and unpauses A2DP concurrently, achieving smooth audio transition in ~200-300 ms.
+- **Overlapping A2DP Startup**: After sound qualifies under the priority rules below, the switcher sends the foreground request and unpauses A2DP together. End-to-end onset depends on qualification time and the Bluetooth transport; no fixed latency is guaranteed.
 - **Multi-point Limitations**: Galaxy Buds firmware supports a maximum of **2 active ACL links** simultaneously (e.g. Linux + Phone). If a third device connects, the Buds firmware will evict the idle host.
+
+
+## Notification priority (2026-11-08)
+
+Linux notifications must not claim foreground from another device. While monitoring the private waiting output, active streams tagged `media.role=event`, `notification`, `alert`, or an `event.id` suppress takeover detection. Muted/corked/zero-volume streams and streams on other outputs are ignored. Because the meter mixes all streams, simultaneous real media waits until the tagged notification stream ends. Notification metadata is checked at most four times per second, and only when the waiting monitor has sound.
+
+For unlabelled sounds, require 1 second of sustained sound before taking over. When another device reports A2DP/CIS media playback, require 2 seconds instead. Losing foreground during playback also starts a 2-second cooldown. Separate brief notification sounds do not accumulate through silence. Call suppression still applies, and background idleness never resumes the Buds by itself. Once Linux owns foreground, notifications play normally through its existing output.
+
+This deliberately trades the earlier 100 ms takeover qualification for fewer unwanted switches. Long unlabelled notification sounds can still qualify; reliable classification depends on application metadata. These rules affect Linux takeover requests, not the phone/tablet's native switching implementation.

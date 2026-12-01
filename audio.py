@@ -15,6 +15,19 @@ def active_inputs(inputs):
             and any(channel.get("value", 0) > 0 for channel in item.get("volume", {}).values())]
 
 
+def notification_active(inputs, sink):
+    for item in inputs:
+        if item.get("sink") != sink or item.get("corked", True) or item.get("mute", False):
+            continue
+        volume = item.get("volume", {})
+        if volume and not any(channel.get("value", 0) > 0 for channel in volume.values()):
+            continue
+        properties = item.get("properties", {})
+        if str(properties.get("media.role", "")).lower() in ("event", "notification", "alert") or properties.get("event.id"):
+            return True
+    return False
+
+
 def route(address):
     sinks = json.loads(pactl("-f", "json", "list", "sinks"))
     matches = [s for s in sinks if str(s.get("properties", {}).get("api.bluez5.address", "")).upper() == address.upper()]

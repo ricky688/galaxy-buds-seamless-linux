@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import audio
 
@@ -71,6 +72,8 @@ class Endpoints:
         self.recorder = None
         self.source_name = None
         self.suspended_by_us = False
+        self._notification_checked_at = float("-inf")
+        self._notification_active = False
 
     def __enter__(self):
         try:
@@ -88,6 +91,7 @@ class Endpoints:
         return self
 
     def stop_meter(self):
+        self.source_name = None
         if self.recorder:
             self.recorder.terminate()
             try:
@@ -123,6 +127,8 @@ class Endpoints:
         self.source_name = target["monitor_source"]
 
     def peak(self):
+        if self.recorder is None:
+            return None
         if self.recorder.poll() is not None:
             raise RuntimeError("Output peak meter stopped")
         while True:
@@ -141,7 +147,17 @@ class Endpoints:
         del self.buffer[:count]
         if sys.byteorder != "little":
             values.byteswap()
-        return max(map(abs, values), default=0)
+        peak = max(map(abs, values), default=0)
+        if peak >= 0.001 and self.source_name == self.fallback["monitor_source"]:
+            now = time.monotonic()
+            if now - self._notification_checked_at >= 0.25:
+                streams = json.loads(audio.pactl("-f", "json", "list", "sink-inputs"))
+                self._notification_active = audio.notification_active(streams, self.fallback["index"])
+                self._notification_checked_at = now
+            # The monitor mixes streams; hold takeover until a tagged notification ends.
+            if self._notification_active:
+                return 0
+        return peak
 
     def mute_fallback(self, muted):
         if self.waiting_module is not None:
