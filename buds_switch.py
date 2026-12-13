@@ -26,23 +26,59 @@ def emit(event, **details):
     print(json.dumps({"at": time.time(), "event": event, **details}), flush=True)
 
 
+def find_device(bus, address):
+    objects = dbus.Interface(bus.get_object("org.bluez", "/"),
+                             "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
+    candidates = [str(path) for path, interfaces in objects.items()
+                  if str(interfaces.get("org.bluez.Device1", {}).get("Address", "")).upper() == address.upper()]
+    if len(candidates) != 1:
+        return None, None
+    path = candidates[0]
+    return path, objects[dbus.ObjectPath(path)]["org.bluez.Device1"]
+
+
 class Profile(dbus.service.Object):
     object_path = "/org/budsswitch/profile"
 
     def __init__(self, bus, device, address, mode, loop):
         super().__init__(bus, self.object_path)
-        self.device, self.mode, self.loop = device, mode, loop
+        self.bus, self.device, self.mode, self.loop = bus, device, mode, loop
         self.bluez_device = dbus.Interface(bus.get_object("org.bluez", device), "org.bluez.Device1")
         self.address = address
+        self.device_suffix = "/dev_" + address.upper().replace(":", "_")
         self.sock = None
         self.result = 1
         self.buffer = bytearray()
         self.sequence = 0
         self.closed = threading.Event()
         self.connected = threading.Event()
+        self.lock = threading.Lock()
         self.connect_delay = 1
+        self.connect_in_flight = False
         self.on_state = None
         self.worker = None
+
+    def refresh_device(self, path=None):
+        if path is None:
+            path, _ = find_device(self.bus, self.address)
+        with self.lock:
+            if path and path != self.device:
+                self.device = path
+                self.bluez_device = dbus.Interface(self.bus.get_object("org.bluez", path), "org.bluez.Device1")
+                emit("device-path-updated", path=path)
+                return True
+        return False
+
+    def matches_device(self, device):
+        path = str(device)
+        with self.lock:
+            current = self.device
+        if path == current:
+            return True
+        if path.endswith(self.device_suffix):
+            self.refresh_device(path)
+            return True
+        return False
 
     @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
     def Release(self):
@@ -51,11 +87,13 @@ class Profile(dbus.service.Object):
 
     @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
     def RequestDisconnection(self, device):
-        if str(device) == self.device:
+        if self.matches_device(device):
             if self.mode == "seamless":
-                if self.sock:
+                with self.lock:
+                    sock = self.sock
+                if sock:
                     try:
-                        self.sock.shutdown(socket.SHUT_RDWR)
+                        sock.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
                 return
@@ -65,51 +103,97 @@ class Profile(dbus.service.Object):
     @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
     def NewConnection(self, device, fd, properties):
         descriptor = fd.take()
-        if str(device) != self.device or self.sock is not None:
+        with self.lock:
+            has_sock = self.sock is not None
+        if not self.matches_device(device) or has_sock:
             socket.socket(fileno=descriptor).close()
             raise dbus.exceptions.DBusException("Unexpected peer", name="org.bluez.Error.Rejected")
-        self.sock = socket.socket(fileno=descriptor)
-        self.sock.settimeout(1)
-        self.connected.set()
-        if self.worker is None:
-            self.worker = threading.Thread(target=self.work)
-            self.worker.start()
+        sock = socket.socket(fileno=descriptor)
+        sock.settimeout(1)
+        with self.lock:
+            self.sock = sock
+            self.connect_in_flight = False
+            self.connect_delay = 1
+            self.connected.set()
+            if self.worker is None:
+                self.worker = threading.Thread(target=self.work)
+                self.worker.start()
 
     def connect_control(self):
-        if not self.closed.is_set() and self.sock is None:
-            try:
-                self.bluez_device.ConnectProfile(
-                    smep.UUID, reply_handler=lambda: None,
-                    error_handler=self.connection_failed, timeout=30)
-            except dbus.DBusException as error:
-                self.connection_failed(error)
+        with self.lock:
+            if self.closed.is_set() or self.sock is not None or self.connect_in_flight:
+                return False
+            self.connect_in_flight = True
+            bluez_device = self.bluez_device
+        try:
+            bluez_device.ConnectProfile(
+                smep.UUID, reply_handler=self.connection_replied,
+                error_handler=self.connection_failed, timeout=30)
+        except dbus.DBusException as error:
+            self.connection_failed(error)
         return False
+
+    def connection_replied(self):
+        with self.lock:
+            self.connect_in_flight = False
+            should_retry = (
+                not self.closed.is_set()
+                and self.mode == "seamless"
+                and self.sock is None
+                and self.worker is None
+            )
+            delay = self.connect_delay
+            if should_retry:
+                self.connect_delay = min(self.connect_delay * 2, 15)
+        if should_retry:
+            emit("reconnect-wait", seconds=delay)
+            GLib.timeout_add_seconds(delay, self.connect_control)
 
     def connection_failed(self, error):
         emit("control-connect-error", message=str(error))
-        if self.closed.is_set():
+        if isinstance(error, dbus.DBusException) and error.get_dbus_name() == "org.freedesktop.DBus.Error.UnknownObject":
+            self.refresh_device()
+        with self.lock:
+            self.connect_in_flight = False
+            closed = self.closed.is_set()
+            worker = self.worker
+            delay = self.connect_delay
+            if not closed and self.mode == "seamless" and worker is None:
+                self.connect_delay = min(self.connect_delay * 2, 15)
+        if closed:
             return
         if self.mode != "seamless":
             self.loop.quit()
-        elif self.worker is None:
-            emit("reconnect-wait", seconds=self.connect_delay)
-            GLib.timeout_add_seconds(self.connect_delay, self.connect_control)
-            self.connect_delay = min(self.connect_delay * 2, 15)
+        elif worker is None:
+            emit("reconnect-wait", seconds=delay)
+            GLib.timeout_add_seconds(delay, self.connect_control)
+
+    def on_properties_changed(self, interface, changed, invalidated, path=None):
+        if interface != "org.bluez.Device1" or not path or not self.matches_device(path):
+            return
+        with self.lock:
+            need_connect = bool(changed.get("Connected")) and self.sock is None and not self.closed.is_set()
+            if need_connect:
+                self.connect_delay = 1
+        if need_connect:
+            GLib.idle_add(self.connect_control)
 
     def wait_for_connection(self):
         """Wait for Buds to reconnect. While waiting, no null sink is used and physical audio is active."""
         self.on_state = None
-        if self.sock:
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+        with self.lock:
+            sock = self.sock
             self.sock = None
-        self.connected.clear()
+            self.connected.clear()
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         self.buffer.clear()
         self.sequence = 0
         delay = 2
@@ -199,17 +283,53 @@ class Profile(dbus.service.Object):
         raise RuntimeError("Buds audio endpoint did not appear after native initialization")
 
     def connect_audio(self):
+        """Connect A2DP profile on the GLib main thread (dbus-python is not thread-safe)."""
         deadline = time.monotonic() + 15
         while not self.closed.is_set():
-            try:
-                self.bluez_device.ConnectProfile("0000110b-0000-1000-8000-00805f9b34fb", timeout=15)
+            done = threading.Event()
+            outcome = {"error": None}
+
+            def _do_connect():
+                with self.lock:
+                    bluez_device = self.bluez_device
+
+                def _ok():
+                    done.set()
+
+                def _err(err):
+                    outcome["error"] = err
+                    done.set()
+
+                try:
+                    bluez_device.ConnectProfile(
+                        "0000110b-0000-1000-8000-00805f9b34fb",
+                        reply_handler=_ok,
+                        error_handler=_err,
+                        timeout=15,
+                    )
+                except dbus.DBusException as err:
+                    outcome["error"] = err
+                    done.set()
+                return False
+
+            GLib.idle_add(_do_connect)
+            while not self.closed.is_set() and not done.wait(0.1):
+                pass
+            if self.closed.is_set():
+                return
+            error = outcome["error"]
+            if error is None:
                 break
-            except dbus.DBusException as error:
-                if error.get_dbus_name() == "org.bluez.Error.AlreadyConnected":
-                    break
-                if error.get_dbus_name() != "org.bluez.Error.InProgress" or time.monotonic() >= deadline:
-                    raise
+            name = error.get_dbus_name() if isinstance(error, dbus.DBusException) else None
+            if name == "org.bluez.Error.AlreadyConnected":
+                break
+            if name == "org.freedesktop.DBus.Error.UnknownObject" and time.monotonic() < deadline:
+                GLib.idle_add(self.refresh_device)
                 self.closed.wait(0.2)
+                continue
+            if name != "org.bluez.Error.InProgress" or time.monotonic() >= deadline:
+                raise error
+            self.closed.wait(0.2)
 
     def seamless(self):
         while not self.closed.is_set():
@@ -320,7 +440,7 @@ class Profile(dbus.service.Object):
                                         apply(policy.peak(peak, time.monotonic()))
 
                             apply(policy.tick(time.monotonic()))
-                        except (OSError, dbus.DBusException, RuntimeError) as error:
+                        except (OSError, dbus.DBusException, RuntimeError, subprocess.SubprocessError) as error:
                             emit("control-lost", message=str(error))
                             break
                 finally:
@@ -347,14 +467,9 @@ def main():
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
-    objects = dbus.Interface(bus.get_object("org.bluez", "/"),
-                             "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
-    candidates = [str(path) for path, interfaces in objects.items()
-                  if str(interfaces.get("org.bluez.Device1", {}).get("Address", "")).upper() == args.address.upper()]
-    if len(candidates) != 1:
+    device, properties = find_device(bus, args.address)
+    if device is None:
         parser.error("Expected exactly one known device; pair it in Linux Bluetooth settings first")
-    device = candidates[0]
-    properties = objects[dbus.ObjectPath(device)]["org.bluez.Device1"]
     if not properties.get("Paired") or smep.UUID not in properties.get("UUIDs", []):
         parser.error("Device must be paired and advertise the SMEP service")
     loop = GLib.MainLoop()
@@ -363,7 +478,13 @@ def main():
     manager.RegisterProfile(profile.object_path, smep.UUID,
                             {"Role": "client", "Service": smep.UUID,
                              "Name": "BudsSwitchLinux", "RequireAuthentication": True,
-                             "AutoConnect": False})
+                             "AutoConnect": True})
+    bus.add_signal_receiver(
+        profile.on_properties_changed,
+        dbus_interface="org.freedesktop.DBus.Properties",
+        signal_name="PropertiesChanged",
+        path_keyword="path",
+    )
 
     def timeout():
         if args.mode == "seamless":
@@ -395,7 +516,10 @@ def main():
             profile.worker.join()
         if profile.sock:
             profile.sock.close()
-        manager.UnregisterProfile(profile.object_path)
+        try:
+            manager.UnregisterProfile(profile.object_path)
+        except dbus.DBusException:
+            pass
         cleanup_orphaned_null_sinks(args.address)
     return profile.result
 

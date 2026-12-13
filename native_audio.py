@@ -40,6 +40,7 @@ def cleanup_orphaned_null_sinks(address=None):
 class Endpoints:
     def __init__(self, address):
         cleanup_orphaned_null_sinks(address)
+        self.address = address
         self.sinks = json.loads(audio.pactl("-f", "json", "list", "sinks"))
         buds = [s for s in self.sinks if s.get("properties", {}).get("api.bluez5.address", "").upper() == address.upper()]
         if len(buds) != 1:
@@ -151,8 +152,11 @@ class Endpoints:
         if peak >= 0.001 and self.source_name == self.fallback["monitor_source"]:
             now = time.monotonic()
             if now - self._notification_checked_at >= 0.25:
-                streams = json.loads(audio.pactl("-f", "json", "list", "sink-inputs"))
-                self._notification_active = audio.notification_active(streams, self.fallback["index"])
+                try:
+                    streams = json.loads(audio.pactl("-f", "json", "list", "sink-inputs"))
+                    self._notification_active = audio.notification_active(streams, self.fallback["index"])
+                except (subprocess.SubprocessError, json.JSONDecodeError):
+                    self._notification_active = False
                 self._notification_checked_at = now
             # The monitor mixes streams; hold takeover until a tagged notification ends.
             if self._notification_active:
@@ -168,11 +172,24 @@ class Endpoints:
         self.last_mute = wanted
 
     def suspend_buds(self, suspended):
-        audio.pactl("suspend-sink", self.buds["name"], "1" if suspended else "0")
+        try:
+            audio.pactl("suspend-sink", self.buds["name"], "1" if suspended else "0")
+        except subprocess.CalledProcessError:
+            # PipeWire may recreate the Buds sink on A2DP <-> HSP/HFP profile switches.
+            self.refresh_buds(self.address)
+            audio.pactl("suspend-sink", self.buds["name"], "1" if suspended else "0")
         self.suspended_by_us = suspended
 
     def select(self, target):
-        audio.pactl("set-default-sink", target["name"])
+        is_buds = target is self.buds
+        try:
+            audio.pactl("set-default-sink", target["name"])
+        except subprocess.CalledProcessError:
+            if not is_buds:
+                raise
+            self.refresh_buds(self.address)
+            target = self.buds
+            audio.pactl("set-default-sink", target["name"])
         self.last_default = target["name"]
         for item in json.loads(audio.pactl("-f", "json", "list", "sink-inputs")):
             # Every stream on the managed endpoints must follow, including continuous loopbacks.
@@ -180,8 +197,12 @@ class Endpoints:
                 continue
             if item["sink"] != target["index"]:
                 original, _ = self.moves.get(item["index"], (item["sink"], None))
-                audio.pactl("move-sink-input", str(item["index"]), target["name"])
-                self.moves[item["index"]] = original, target["index"]
+                try:
+                    audio.pactl("move-sink-input", str(item["index"]), target["name"])
+                    self.moves[item["index"]] = original, target["index"]
+                except subprocess.SubprocessError:
+                    # Short-lived streams (e.g. notifications) may exit before move-sink-input runs.
+                    continue
 
     def __exit__(self, *exception):
         self.stop_meter()
